@@ -1938,6 +1938,8 @@ static enum power_supply_property smb5_batt_props[] = {
 	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
 #endif
 	POWER_SUPPLY_PROP_TIME_TO_FULL_NOW,
+	/* Charging control alias for LineageOS health HAL (4.14 parity) */
+	POWER_SUPPLY_PROP_BATTERY_CHARGING_ENABLED,
 };
 
 #define DEBUG_ACCESSORY_TEMP_DECIDEGC	250
@@ -2038,6 +2040,7 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 		rc = smblib_get_prop_from_bms(chg,
 				SMB5_QG_TIME_TO_FULL_NOW, &pval->intval);
 		break;
+	case POWER_SUPPLY_PROP_BATTERY_CHARGING_ENABLED:
 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
 		pval->intval = !get_effective_result(chg->chg_disable_votable);
 		break;
@@ -2109,6 +2112,7 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 		smb5_config_iterm(chg, val->intval, 50);
 		break;
 #endif
+	case POWER_SUPPLY_PROP_BATTERY_CHARGING_ENABLED:
 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
 		rc = vote(chg->chg_disable_votable, USER_VOTER, !val->intval, 0);
 		break;
@@ -2135,6 +2139,7 @@ static int smb5_batt_prop_is_writeable(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 	case POWER_SUPPLY_PROP_CAPACITY:
 	case POWER_SUPPLY_PROP_INPUT_SUSPEND:
+	case POWER_SUPPLY_PROP_BATTERY_CHARGING_ENABLED:
 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
 	case POWER_SUPPLY_PROP_DP_DM:
 	case POWER_SUPPLY_PROP_PARALLEL_DISABLE:

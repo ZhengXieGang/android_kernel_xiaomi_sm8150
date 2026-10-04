@@ -261,6 +261,8 @@ enum power_supply_property {
 	POWER_SUPPLY_PROP_ESR_NOMINAL,
 	POWER_SUPPLY_PROP_RESISTANCE_ID,
 	POWER_SUPPLY_PROP_DEBUG_BATTERY,
+	/* Charging control (LineageOS health HAL) alias for CHARGING_ENABLED */
+	POWER_SUPPLY_PROP_BATTERY_CHARGING_ENABLED,
 };
 
 enum power_supply_type {

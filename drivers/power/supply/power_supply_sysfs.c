@@ -324,6 +324,8 @@ static struct power_supply_attr power_supply_attrs[] = {
 	POWER_SUPPLY_ATTR(ESR_NOMINAL),
 	POWER_SUPPLY_ATTR(RESISTANCE_ID),
 	POWER_SUPPLY_ATTR(DEBUG_BATTERY),
+	/* Charging control (LineageOS health HAL); mirror enum power_supply_property */
+	POWER_SUPPLY_ATTR(BATTERY_CHARGING_ENABLED),
 };
 
 static struct attribute *

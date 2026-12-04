@@ -1,0 +1,461 @@
+name: 构建并发布 raphael 内核 (crDroid 16)
+
+on:
+  push:
+    tags:
+      - 'raphael-5.4.302-KSUN-*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '发布 Tag 名称（留空则使用 raphael-5.4.302-KSUN-YYYYMMDD）'
+        required: false
+        default: ''
+      base_release_tag:
+        description: '用于提取 IKCFG 与 AnyKernel3/dtbo 模板的基准 Release Tag'
+        required: false
+        default: 'raphael-5.4.302-KSUN-20261004'
+      publish_release:
+        description: '构建完成后是否自动发布 GitHub Release'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: 编译内核并打包 AnyKernel3
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: 释放运行器磁盘空间（保留 Android NDK）
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/share/boost \
+            /usr/local/lib/android/sdk/platforms \
+            /usr/local/lib/android/sdk/system-images \
+            /usr/local/lib/android/sdk/sources \
+            /usr/local/lib/android/sdk/add-ons \
+            /usr/local/lib/android/sdk/emulator
+          df -h
+
+      - name: 检出内核源码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 解析构建元信息与发布参数
+        id: meta
+        run: |
+          BUILD_DATE="$(TZ=Asia/Shanghai date +%Y%m%d)"
+          SHORT_SHA="$(git rev-parse --short=12 HEAD)"
+
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            RELEASE_TAG="${{ github.ref_name }}"
+            SHOULD_PUBLISH="true"
+            if [[ "$RELEASE_TAG" =~ ([0-9]{8})$ ]]; then
+              BUILD_DATE="${BASH_REMATCH[1]}"
+            fi
+          else
+            RELEASE_TAG="${{ inputs.release_tag }}"
+            if [ -z "$RELEASE_TAG" ]; then
+              RELEASE_TAG="raphael-5.4.302-KSUN-${BUILD_DATE}"
+            fi
+            SHOULD_PUBLISH="${{ inputs.publish_release }}"
+          fi
+
+          BASE_TAG="${{ inputs.base_release_tag }}"
+          if [ -z "$BASE_TAG" ]; then
+            BASE_TAG="raphael-5.4.302-KSUN-20261004"
+          fi
+
+          KSU_VER="$(awk -F':=' '/KSU_VERSION_OVERRIDE/{gsub(/[ \t]/,"",$2); print $2}' drivers/kernelsu/ksun-version.mk)"
+          KSU_TAG="$(awk -F':=' '/KSU_VERSION_TAG_OVERRIDE/{gsub(/[ \t]/,"",$2); print $2}' drivers/kernelsu/ksun-version.mk)"
+
+          echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "base_tag=${BASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "ksu_ver=${KSU_VER}" >> "$GITHUB_OUTPUT"
+          echo "ksu_tag=${KSU_TAG}" >> "$GITHUB_OUTPUT"
+          echo "zip_name=raphael-RaphGhost-5.4.302-KSUN-${BUILD_DATE}-anykernel3.zip" >> "$GITHUB_OUTPUT"
+
+          echo "Release Tag: ${RELEASE_TAG}, Base Tag: ${BASE_TAG}, Short SHA: ${SHORT_SHA}, KSU: ${KSU_TAG}-${KSU_VER}"
+
+      - name: 安装宿主机构建依赖与准备 Clang 工具链
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison flex libssl-dev libelf-dev pkg-config \
+            cpio python3 unzip zip curl ca-certificates xz-utils
+
+          # 优先复用运行器预装的 Android NDK LLVM 工具链
+          TC_BIN=""
+          for candidate in \
+            "${ANDROID_NDK_LATEST_HOME:-}/toolchains/llvm/prebuilt/linux-x86_64/bin" \
+            "${ANDROID_NDK_HOME:-}/toolchains/llvm/prebuilt/linux-x86_64/bin" \
+            /usr/local/lib/android/sdk/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin; do
+            if [ -x "${candidate}/clang" ] && [ -x "${candidate}/ld.lld" ]; then
+              TC_BIN="$candidate"
+            fi
+          done
+
+          # 若未找到可用 NDK 工具链，则下载 Google AOSP 预编译 Clang
+          if [ -z "$TC_BIN" ]; then
+            echo "未检测到可用 NDK LLVM，回退下载 AOSP Clang r547379..."
+            mkdir -p /tmp/aosp-clang
+            curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz" \
+              -o /tmp/aosp-clang.tar.gz
+            tar -xzf /tmp/aosp-clang.tar.gz -C /tmp/aosp-clang
+            rm -f /tmp/aosp-clang.tar.gz
+            TC_BIN="/tmp/aosp-clang/bin"
+          fi
+
+          echo "使用工具链目录: ${TC_BIN}"
+          echo "${TC_BIN}" >> "$GITHUB_PATH"
+          export PATH="${TC_BIN}:$PATH"
+          clang --version
+          ld.lld --version
+
+      - name: 下载基准 Release 包并提取 IKCFG 配置种子
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download "${{ steps.meta.outputs.base_tag }}" \
+            -R "${{ github.repository }}" \
+            -p "*.zip" \
+            -O /tmp/base_ak3.zip
+
+          mkdir -p "${{ github.workspace }}/../out"
+          python3 - <<'PY'
+          import gzip
+          import pathlib
+          import zipfile
+
+          zf = zipfile.ZipFile("/tmp/base_ak3.zip")
+          img = gzip.decompress(zf.read("Image.gz"))
+          start = img.find(b"IKCFG_ST")
+          end = img.find(b"IKCFG_ED", start)
+          assert start != -1 and end != -1, "未在基准 Image.gz 中找到内嵌 IKCFG"
+          cfg = gzip.decompress(img[start + 8 : end])
+          out_cfg = pathlib.Path("${{ github.workspace }}/../out/.config")
+          out_cfg.write_bytes(cfg)
+          print(f"已提取 IKCFG ({len(cfg.splitlines())} 行) -> {out_cfg}")
+          PY
+
+      - name: 配置并校验内核 .config
+        run: |
+          OUT_DIR="${{ github.workspace }}/../out"
+          ./scripts/config --file "${OUT_DIR}/.config" \
+            --disable CONFIG_SMB1390_CHARGE_PUMP \
+            --enable CONFIG_SMB1390_CHARGE_PUMP_PSY \
+            --set-str CONFIG_LOCALVERSION "-RaphGhost-KSUN" \
+            --set-str CONFIG_CMDLINE "cgroup_disable=pressure" \
+            --enable CONFIG_CMDLINE_EXTEND \
+            --enable CONFIG_TMPFS_XATTR \
+            --enable CONFIG_TMPFS_POSIX_ACL \
+            --enable CONFIG_SYSFS_SYSCALL \
+            --enable CONFIG_SCHED_TUNE \
+            --enable CONFIG_KSU \
+            --enable CONFIG_KSU_KPROBES_HOOK \
+            --enable CONFIG_LTO_CLANG \
+            --enable CONFIG_THINLTO
+
+          make O="${OUT_DIR}" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            olddefconfig
+
+          # 断言关键配置项，确保与 crDroid 16 与上游 SMB1390 PSY 要求完全一致
+          grep -qx 'CONFIG_SMB1390_CHARGE_PUMP_PSY=y' "${OUT_DIR}/.config"
+          grep -qx '# CONFIG_SMB1390_CHARGE_PUMP is not set' "${OUT_DIR}/.config"
+          grep -qx 'CONFIG_SCHED_TUNE=y' "${OUT_DIR}/.config"
+          grep -qx 'CONFIG_KSU=y' "${OUT_DIR}/.config"
+          grep -qx 'CONFIG_KSU_KPROBES_HOOK=y' "${OUT_DIR}/.config"
+          grep -qx 'CONFIG_TMPFS_XATTR=y' "${OUT_DIR}/.config"
+          grep -qx 'CONFIG_TMPFS_POSIX_ACL=y' "${OUT_DIR}/.config"
+          grep -qx 'CONFIG_SYSFS_SYSCALL=y' "${OUT_DIR}/.config"
+          grep -qx 'CONFIG_CMDLINE="cgroup_disable=pressure"' "${OUT_DIR}/.config"
+          grep -qx 'CONFIG_CMDLINE_EXTEND=y' "${OUT_DIR}/.config"
+          grep -qx 'CONFIG_LOCALVERSION="-RaphGhost-KSUN"' "${OUT_DIR}/.config"
+          grep -qx '# CONFIG_DEVTMPFS is not set' "${OUT_DIR}/.config"
+          grep -qx '# CONFIG_DRM_MSM is not set' "${OUT_DIR}/.config"
+
+      - name: 编译内核镜像与设备树
+        run: |
+          OUT_DIR="${{ github.workspace }}/../out"
+          make -j"$(nproc)" O="${OUT_DIR}" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            Image.gz dtbs
+
+          if [ ! -f "${OUT_DIR}/arch/arm64/boot/dts/xiaomi/sm8150-v2-xiaomi.dtb" ]; then
+            make -j"$(nproc)" O="${OUT_DIR}" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+              CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+              OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+              CLANG_TRIPLE=aarch64-linux-gnu- \
+              CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+              xiaomi/sm8150-v2-xiaomi.dtb
+          fi
+
+      - name: 校验内核与设备树编译产物
+        run: |
+          python3 - <<'PY'
+          import gzip
+          import pathlib
+          import re
+          import struct
+
+          out = pathlib.Path("${{ github.workspace }}/../out")
+          img_gz = out / "arch/arm64/boot/Image.gz"
+          assert img_gz.is_file(), f"缺少 {img_gz}"
+          img = gzip.decompress(img_gz.read_bytes())
+          banners = [
+              m.group(0).decode("utf-8", "replace")
+              for m in re.finditer(rb"Linux version 5\.4\.[^\x00]+", img)
+          ]
+          assert banners, "未找到 Linux version banner"
+          print("Kernel Banner:", banners[0])
+          assert "5.4.302-RaphGhost-KSUN" in banners[0]
+          assert "-dirty" not in banners[0], f"检测到 dirty 后缀: {banners[0]}"
+
+          for name in ["sm8150-xiaomi.dtb", "sm8150-v2-xiaomi.dtb", "raphael-sm8150-overlay.dtbo"]:
+              p = out / "arch/arm64/boot/dts/xiaomi" / name
+              data = p.read_bytes()
+              magic, totalsize = struct.unpack(">II", data[:8])
+              assert magic == 0xD00DFEED, f"{name} magic 异常: 0x{magic:08x}"
+              assert len(data) == totalsize, f"{name} 长度不匹配: {len(data)} vs {totalsize}"
+              print(f"FDT 校验通过: {name} ({len(data)} bytes)")
+          PY
+
+      - name: 制作 dtb、更新 13-entry dtbo.img 并打包 AnyKernel3
+        id: package
+        run: |
+          OUT_DIR="${{ github.workspace }}/../out"
+          AK3_DIR="${{ github.workspace }}/../ak3"
+          ZIP_PATH="${{ github.workspace }}/../${{ steps.meta.outputs.zip_name }}"
+
+          rm -rf "${AK3_DIR}" && mkdir -p "${AK3_DIR}"
+          unzip -q /tmp/base_ak3.zip -d "${AK3_DIR}"
+
+          cp "${OUT_DIR}/arch/arm64/boot/Image.gz" "${AK3_DIR}/Image.gz"
+
+          # 拼接 v1 + v2 两个 SoC 的 DTB，并校验 FDT 边界
+          cat \
+            "${OUT_DIR}/arch/arm64/boot/dts/xiaomi/sm8150-xiaomi.dtb" \
+            "${OUT_DIR}/arch/arm64/boot/dts/xiaomi/sm8150-v2-xiaomi.dtb" \
+            > "${AK3_DIR}/dtb"
+
+          # 保持原厂 13 条目 dtbo.img 结构，仅替换第 11 项 (raphael)
+          python3 - <<'PY'
+          import pathlib
+          import struct
+          import zipfile
+
+          out = pathlib.Path("${{ github.workspace }}/../out")
+          ak3 = pathlib.Path("${{ github.workspace }}/../ak3")
+
+          # 校验拼接后的 dtb
+          dtb_bytes = (ak3 / "dtb").read_bytes()
+          pos, count = 0, 0
+          while pos < len(dtb_bytes):
+              magic, totalsize = struct.unpack(">II", dtb_bytes[pos : pos + 8])
+              assert magic == 0xD00DFEED, f"dtb[{count}] magic 异常"
+              pos += totalsize
+              count += 1
+          assert count == 2 and pos == len(dtb_bytes), f"dtb 结构异常: count={count}, pos={pos}/{len(dtb_bytes)}"
+
+          # 读取基准 13-entry dtbo.img
+          zf = zipfile.ZipFile("/tmp/base_ak3.zip")
+          orig_dtbo = zf.read("dtbo.img")
+          magic, total_size, hdr_size, entry_size, entry_count, entry_offset, page_size, version = struct.unpack(
+              ">8I", orig_dtbo[:32]
+          )
+          assert magic == 0xD7B7AB1E and entry_count == 13 and hdr_size == 32 and entry_size == 32
+
+          new_raphael_ovl = (out / "arch/arm64/boot/dts/xiaomi/raphael-sm8150-overlay.dtbo").read_bytes()
+          ovl_magic, _ = struct.unpack(">II", new_raphael_ovl[:8])
+          assert ovl_magic == 0xD00DFEED
+
+          entries_meta = []
+          payloads = []
+          for i in range(entry_count):
+              off = entry_offset + i * entry_size
+              dt_sz, dt_off, dt_id, dt_rev, c0, c1, c2, c3 = struct.unpack(">8I", orig_dtbo[off : off + 32])
+              payload = new_raphael_ovl if i == 11 else orig_dtbo[dt_off : dt_off + dt_sz]
+              entries_meta.append((dt_id, dt_rev, c0, c1, c2, c3))
+              payloads.append(payload)
+
+          # 重新打包并保持原厂页/表布局
+          data_start = entry_offset + entry_count * entry_size
+          cur_off = data_start
+          entry_table = bytearray()
+          body = bytearray()
+          for meta, payload in zip(entries_meta, payloads):
+              dt_id, dt_rev, c0, c1, c2, c3 = meta
+              entry_table.extend(struct.pack(">8I", len(payload), cur_off, dt_id, dt_rev, c0, c1, c2, c3))
+              body.extend(payload)
+              cur_off += len(payload)
+
+          new_total_size = data_start + len(body)
+          header = struct.pack(
+              ">8I",
+              magic,
+              new_total_size,
+              hdr_size,
+              entry_size,
+              entry_count,
+              entry_offset,
+              page_size,
+              version,
+          )
+          new_dtbo = header + bytes(entry_table) + bytes(body)
+          (ak3 / "dtbo.img").write_bytes(new_dtbo)
+
+          # 回读逐字节校验
+          verify = (ak3 / "dtbo.img").read_bytes()
+          vmagic, vtotal, _, _, vcnt, voff, vpg, vver = struct.unpack(">8I", verify[:32])
+          assert (vmagic, vtotal, vcnt, voff, vpg, vver) == (0xD7B7AB1E, new_total_size, 13, entry_offset, page_size, version)
+          for i in range(13):
+              o1 = entry_offset + i * 32
+              sz1, off1, id1, rev1, *c_new = struct.unpack(">8I", verify[o1 : o1 + 32])
+              sz0, off0, id0, rev0, *c_old = struct.unpack(">8I", orig_dtbo[o1 : o1 + 32])
+              assert (id1, rev1, c_new) == (id0, rev0, c_old), f"entry[{i}] 元数据变更"
+              if i == 11:
+                  assert verify[off1 : off1 + sz1] == new_raphael_ovl
+              else:
+                  assert verify[off1 : off1 + sz1] == orig_dtbo[off0 : off0 + sz0]
+          print(f"dtbo.img 生成并逐字节校验成功 ({len(verify)} bytes, 13 entries)")
+          PY
+
+          # 更新 anykernel.sh 与 README.txt
+          SHORT_SHA="${{ steps.meta.outputs.short_sha }}" \
+          KSU_VER="${{ steps.meta.outputs.ksu_ver }}" \
+          KSU_TAG="${{ steps.meta.outputs.ksu_tag }}" \
+          BUILD_DATE="${{ steps.meta.outputs.build_date }}" \
+          AK3_DIR="${AK3_DIR}" \
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          short_sha = os.environ["SHORT_SHA"]
+          ksu_ver = os.environ["KSU_VER"]
+          ksu_tag = os.environ["KSU_TAG"]
+          build_date = os.environ["BUILD_DATE"]
+          ak3 = pathlib.Path(os.environ["AK3_DIR"])
+
+          sh_path = ak3 / "anykernel.sh"
+          sh_text = sh_path.read_text(encoding="utf-8")
+          new_ks = f"kernel.string=5.4.302-RaphGhost-KSUN-{short_sha} (KernelSU-Next {ksu_tag}-{ksu_ver}) - raphael/raphaelin"
+          sh_text, n = re.subn(r"^kernel\.string=.*$", new_ks, sh_text, flags=re.M)
+          assert n == 1, "未能在 anykernel.sh 中更新 kernel.string"
+          sh_path.write_text(sh_text, encoding="utf-8")
+
+          readme = f"""=== RaphGhost 5.4.302-KSUN · raphael / raphaelin · AnyKernel3 卡刷包 ===
+
+          是什么
+            Redmi K20 Pro（raphael / raphaelin，SM8150 普通版）的 Linux 5.4.302 内核，
+            基于上游 GengWei1997/android_kernel_xiaomi_sm8150_5.4 合并更新，内置 KernelSU-Next
+            {ksu_tag}-{ksu_ver}（kprobes 钩子）。卡刷包只替换「内核 + 设备树」：系统原有的
+            ramdisk 与 cmdline 原样保留。
+
+          刷入
+            OrangeFox / TWRP：直接安装本 zip。不需要另外刷 dtbo（包内已含配套 dtbo）。
+            重启即为新内核。管理器请使用 KernelSU-Next v3.4.0+（内置构建号 {ksu_ver}）。
+
+          适配范围
+            - 机型：raphael / raphaelin（SM8150）。SM8150P（尊享版 / 855+）暂不支持。
+            - 系统：A16 系自定义 ROM（crDroid 16 等）。
+            - 回退：重刷原 ROM 的 boot 与 dtbo 镜像即可。
+
+          包里有什么
+            - Image.gz ：5.4.302-RaphGhost-KSUN（构建日期 {build_date}，提交 {short_sha}）。
+            - dtb      ：v1 + v2 两个 SoC 的 DTB，bootloader 按芯片自动选择。
+            - dtbo.img ：保持原厂 13 条目结构，仅将 raphael 条目（第 11 项）替换为新编译的 5.4 overlay。
+          """
+          (ak3 / "README.txt").write_text(readme, encoding="utf-8")
+          PY
+
+          (cd "${AK3_DIR}" && zip -r9 -q "${ZIP_PATH}" .)
+          unzip -t "${ZIP_PATH}" > /dev/null
+          ls -lh "${ZIP_PATH}"
+
+          MD5_VAL="$(md5sum "${ZIP_PATH}" | awk '{print $1}')"
+          SHA256_VAL="$(sha256sum "${ZIP_PATH}" | awk '{print $1}')"
+          echo "zip_path=${ZIP_PATH}" >> "$GITHUB_OUTPUT"
+          echo "md5=${MD5_VAL}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256_VAL}" >> "$GITHUB_OUTPUT"
+          echo "MD5: ${MD5_VAL}"
+          echo "SHA256: ${SHA256_VAL}"
+
+      - name: 上传构建产物 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.zip_name }}
+          path: ${{ steps.package.outputs.zip_path }}
+          retention-days: 30
+
+      - name: 发布 GitHub Release
+        if: steps.meta.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.release_tag }}"
+          ZIP_PATH="${{ steps.package.outputs.zip_path }}"
+          BUILD_DATE="${{ steps.meta.outputs.build_date }}"
+          SHORT_SHA="${{ steps.meta.outputs.short_sha }}"
+          KSU_VER="${{ steps.meta.outputs.ksu_ver }}"
+          KSU_TAG="${{ steps.meta.outputs.ksu_tag }}"
+          MD5_VAL="${{ steps.package.outputs.md5 }}"
+          SHA256_VAL="${{ steps.package.outputs.sha256 }}"
+          UPSTREAM_SHA="$(git rev-parse --short=10 origin/MI_RAPHAEL_5.4 || true)"
+
+          cat > /tmp/release_notes.md <<EOF
+          基于上游 [GengWei1997/android_kernel_xiaomi_sm8150_5.4](https://github.com/GengWei1997/android_kernel_xiaomi_sm8150_5.4)（\`MI_RAPHAEL_5.4\` @ \`${UPSTREAM_SHA:-e7c8b73083}\`）合并更新构建，源码提交 \`${SHORT_SHA}\`。
+
+          ## 上游合并更新
+          - **电源与快充**：SMB1390 电荷泵切换至 PSY 驱动（\`CONFIG_SMB1390_CHARGE_PUMP_PSY=y\`），修复 VBAT 接近浮充电压前及时停泵及空 ILIM 投票报错日志；恢复 QC3 充电服务、小米充电日志及 USB \`real_type\` legacy ABI；PPS 请求增加输入电压上限限制与日志去重；燃油表（\`qpnp-fg-gen4\`）优化容量学习（每周期 30% 且充电期间即可启动），未设置 SOH 前不汇报异常数据。
+          - **硬件与内存**：Bluetooth UART 休眠期间保持 RFR 就绪；\`userfaultfd\` 加入 LRU 前先提交 memcg 记账；补充 \`drm/msm\` sysfs 节点及 \`kobject\` uevent 指针扩展。
+          - **容器与兼容**：合入 Droidspaces cgroup noprefix 兼容补丁（\`CONFIG_CGROUP_NOPREFIX_LINKS\`）。
+          - **KernelSU-Next**：更新至内置 \`${KSU_TAG}-${KSU_VER}\`（含管理器包名固定与 service stage 重复触发修复）。
+
+          ## 保留的 crDroid 16 专属修复
+          - **ION**：兼容 MIUI 12.5 遗留 QSEECOM heap id（bit19/27），按名称回退至 \`qsecom_ta\` / \`qsecom\`，修复 Goodix 屏下指纹。
+          - **sched**：保留 \`schedtune\` cgroup 控制接口（未接调度器），修复 crDroid 开机挂载失败 / init 重启。
+          - **power**：在 \`qpnp-smb5\` 原生 \`charging_enabled\` / \`input_suspend\` 基础上补充 \`battery_charging_enabled\` 别名，兼容 LineageOS health HAL。
+          - **scsi**：\`scsi_remove_device()\` 按 GPT 分区名判断（仅含 \`system\`/\`vendor\`/\`super\` 时跳过移除）。
+          - **dts & config**：保留 \`raphael\` dtb/dtbo 构建目标及 \`crdroid-a16.config\` 片段（cmdline、/dev tmpfs SELinux xattr、sysfs(2)、schedtune）。
+
+          ## KernelSU 与刷入说明
+          - 内核内置 **KernelSU-Next ${KSU_TAG}-${KSU_VER}**（kprobes 钩子），建议搭配 KernelSU-Next v3.4.0+ 管理器使用。
+          - 卡刷包：**OrangeFox / TWRP 直接刷入**（仅替换内核、DTB 与第 11 项 raphael DTBO，保留原有 ramdisk 与 cmdline）。
+          - 适用范围：仅 \`raphael\` / \`raphaelin\`（SM8150），**SM8150P（尊享版 / 855+）暂不支持**。
+          - 回退方式：重刷原 ROM 中的 \`boot\` 与 \`dtbo\` 镜像。
+
+          ## 校验信息
+          - 文件：\`${{ steps.meta.outputs.zip_name }}\`
+          - MD5：\`${MD5_VAL}\`
+          - SHA256：\`${SHA256_VAL}\`
+          EOF
+
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP_PATH" -R "${{ github.repository }}" --clobber
+            gh release edit "$TAG" -R "${{ github.repository }}" \
+              --title "crDroid 16 · raphael · RaphGhost 5.4.302 (${BUILD_DATE})" \
+              --notes-file /tmp/release_notes.md \
+              --latest
+          else
+            gh release create "$TAG" "$ZIP_PATH" -R "${{ github.repository }}" \
+              --title "crDroid 16 · raphael · RaphGhost 5.4.302 (${BUILD_DATE})" \
+              --notes-file /tmp/release_notes.md \
+              --latest
+          fi

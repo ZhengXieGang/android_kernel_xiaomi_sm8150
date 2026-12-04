@@ -130,7 +130,7 @@ jobs:
             -p "*.zip" \
             -O /tmp/base_ak3.zip
 
-          mkdir -p "${{ github.workspace }}/../out"
+          mkdir -p "${{ runner.temp }}/out"
           python3 - <<'PY'
           import gzip
           import pathlib
@@ -142,14 +142,14 @@ jobs:
           end = img.find(b"IKCFG_ED", start)
           assert start != -1 and end != -1, "未在基准 Image.gz 中找到内嵌 IKCFG"
           cfg = gzip.decompress(img[start + 8 : end])
-          out_cfg = pathlib.Path("${{ github.workspace }}/../out/.config")
+          out_cfg = pathlib.Path("${{ runner.temp }}/out/.config")
           out_cfg.write_bytes(cfg)
           print(f"已提取 IKCFG ({len(cfg.splitlines())} 行) -> {out_cfg}")
           PY
 
       - name: 配置并校验内核 .config
         run: |
-          OUT_DIR="${{ github.workspace }}/../out"
+          OUT_DIR="${{ runner.temp }}/out"
           ./scripts/config --file "${OUT_DIR}/.config" \
             --disable CONFIG_SMB1390_CHARGE_PUMP \
             --enable CONFIG_SMB1390_CHARGE_PUMP_PSY \
@@ -189,7 +189,7 @@ jobs:
 
       - name: 编译内核镜像与设备树
         run: |
-          OUT_DIR="${{ github.workspace }}/../out"
+          OUT_DIR="${{ runner.temp }}/out"
           make -j"$(nproc)" O="${OUT_DIR}" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
             OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
@@ -214,7 +214,7 @@ jobs:
           import re
           import struct
 
-          out = pathlib.Path("${{ github.workspace }}/../out")
+          out = pathlib.Path("${{ runner.temp }}/out")
           img_gz = out / "arch/arm64/boot/Image.gz"
           assert img_gz.is_file(), f"缺少 {img_gz}"
           img = gzip.decompress(img_gz.read_bytes())
@@ -239,9 +239,9 @@ jobs:
       - name: 制作 dtb、更新 13-entry dtbo.img 并打包 AnyKernel3
         id: package
         run: |
-          OUT_DIR="${{ github.workspace }}/../out"
-          AK3_DIR="${{ github.workspace }}/../ak3"
-          ZIP_PATH="${{ github.workspace }}/../${{ steps.meta.outputs.zip_name }}"
+          OUT_DIR="${{ runner.temp }}/out"
+          AK3_DIR="${{ runner.temp }}/ak3"
+          ZIP_PATH="${{ runner.temp }}/${{ steps.meta.outputs.zip_name }}"
 
           rm -rf "${AK3_DIR}" && mkdir -p "${AK3_DIR}"
           unzip -q /tmp/base_ak3.zip -d "${AK3_DIR}"
@@ -260,8 +260,8 @@ jobs:
           import struct
           import zipfile
 
-          out = pathlib.Path("${{ github.workspace }}/../out")
-          ak3 = pathlib.Path("${{ github.workspace }}/../ak3")
+          out = pathlib.Path("${{ runner.temp }}/out")
+          ak3 = pathlib.Path("${{ runner.temp }}/ak3")
 
           # 校验拼接后的 dtb
           dtb_bytes = (ak3 / "dtb").read_bytes()
